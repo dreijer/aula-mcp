@@ -323,6 +323,12 @@ Form:
 
 `capabilities[area].tools[0]` er altid det rigtige tool at kalde — når en skoles widgets detekteres, listes kun den matchende vendor, så agenten ikke famler ud over flere providers. Det inline `usage`-blok fortæller agenten hvordan den skal opføre sig (cache manifestet, fuzzy-match børnenavne, default til Europe/Copenhagen, svar på brugerens sprog).
 
+### Vedhæftninger til opslag
+
+Kald `aula.posts.list` uden profil- eller ulæstfilter, og giv opslagets `id` som `postId` og vedhæftningens `attachmentIndex` til `aula.posts.get_attachment`. Gentag eventuelle `index`- og `limit`-værdier fra listekaldet. Værktøjet henter siden igen fra Aula; hvis opslaget er flyttet, så list det igen. Listen viser ikke signerede URL'er. Downloadværktøjet accepterer hverken URL eller filnavn som input og henter kun via direkte HTTPS-links til CloudFront, uden at følge omdirigeringer.
+
+Brug `aula.utils.extract_pdf_text` til at læse en PDF uden at gemme den på disk. Giv enten `source: { type: "post", postId, attachmentIndex, index?, limit? }` eller `source: { type: "message", threadId, attachmentIndex, page? }`. For beskeder tælles vedhæftninger fra nul på tværs af beskederne på den valgte side, i rækkefølgen fra `aula.messages.get_thread`. Lokale filstier og URL'er accepteres ikke. Kun direkte HTTPS-links til CloudFront understøttes. PDF'er må højst fylde 10 MiB; teksten afkortes efter 50 sider eller 100.000 tegn, og svaret angiver det med `truncated`.
+
 ### Komme/gå — sæt afleverings- og hentetider
 
 `aula-mcp` er read-only som standard. Sætter du `AULA_MCP_WRITE=1`, registreres ét ekstra tool — `aula.presence.set_template` — der kan oprette eller overskrive et barns komme/gå-skabelon for én dag: afleveringstid, hentetid, henteform (`picked_up_by` "Hentes af", `self_decider` "Selvbestemmer", `send_home` "Sendes hjem", `go_home_with` "Går hjem med") og evt. en ugentlig gentagelse. Læse-toolet `aula.presence.templates` viser den nuværende plan og er altid slået til. Skrive-toolet rører rigtige data i Aula, så det sidder bevidst bag et flag — en agent skal ikke kunne omlægge dit barns hentetid uden at du har slået det til. `writeEnabled` i manifestet afspejler om flaget er sat.

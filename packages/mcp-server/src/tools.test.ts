@@ -469,7 +469,9 @@ describe('slimPost', () => {
     expect(slim.institution).toBe('Klub Solsikken');
     expect(slim.isImportant).toBe(true);
     expect(slim.content).toBe('Kom glad');
-    expect(slim.attachments?.[0]?.url).toBe('https://cdn/plan.pdf');
+    expect(slim.attachments).toEqual([
+      { name: 'plan.pdf', attachmentIndex: 0, mediaType: 'application/pdf' },
+    ]);
   });
 
   test('keeps webUrl when the client set one, and omits it otherwise', () => {
@@ -495,6 +497,6 @@ describe('slimPost', () => {
       attachments: [{ name: 'ingen-url.pdf' }, { file: { name: 'ok.pdf', url: 'https://cdn/ok' } }],
     });
     expect(slim.attachments).toHaveLength(1);
-    expect(slim.attachments?.[0]?.name).toBe('ok.pdf');
+    expect(slim.attachments?.[0]).toEqual({ name: 'ok.pdf', attachmentIndex: 0 });
   });
 });

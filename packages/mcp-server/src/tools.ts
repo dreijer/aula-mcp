@@ -3,7 +3,7 @@
  * Inputs are validated by Zod 4 schemas registered with McpServer.
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TokenStoreError } from '@aula-mcp/aula-auth';
@@ -25,34 +25,122 @@ import { GATED_CONTACT_FILTERS, gateContactList } from './contact-gate.ts';
 import { buildDiscoverManifest } from './discover.ts';
 
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+const PDF_MAX_BYTES = 10 * 1024 * 1024;
+const PDF_MAX_PAGES = 50;
+const PDF_MAX_TEXT = 100_000;
 
-/**
- * Download a CloudFront presigned attachment to a local file and return a
- * result payload. Shared by aula.messages.get_attachment and
- * aula.posts.get_attachment — the two differ only in how they arrive at a
- * URL, not in what they do with it.
- *
- * Deliberately plain `fetch`, not AulaHttpClient: the signature in the URL
- * IS the auth, and Aula cookies / Authorization headers can interfere.
- */
-async function downloadAttachmentToDisk(args: {
+const attachmentIndexSchema = z.number().int().min(0);
+const postAttachmentShape = {
+  postId: z.number().int().positive(),
+  attachmentIndex: attachmentIndexSchema,
+  index: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+};
+const messageAttachmentShape = {
+  threadId: z.number().int().positive(),
+  attachmentIndex: attachmentIndexSchema,
+};
+const verifiedAttachmentInput = z.strictObject({
+  source: z.discriminatedUnion('type', [
+    z.strictObject({ type: z.literal('post'), ...postAttachmentShape }),
+    z.strictObject({
+      type: z.literal('message'),
+      ...messageAttachmentShape,
+      page: z.number().int().min(0).optional(),
+    }),
+  ]),
+});
+
+interface ResolvedAttachment {
   url: string;
   filename: string;
-  /** Prefixed onto the on-disk name to keep sources from colliding. */
-  prefix: string;
   mediaType?: string;
-}): Promise<Record<string, unknown>> {
-  const res = await fetch(args.url);
+}
+
+function attachmentDestination(value: string): URL | null {
+  const url = URL.parse(value);
+  if (
+    url?.protocol !== 'https:' ||
+    !/^[a-z0-9]+\.cloudfront\.net$/.test(url.hostname) ||
+    url.port ||
+    url.username ||
+    url.password ||
+    url.hash
+  ) {
+    return null;
+  }
+  return url;
+}
+
+async function cancelAttachmentBody(body: { cancel(): Promise<void> } | null): Promise<void> {
+  await body?.cancel().catch(() => {
+    // A broken upstream stream must not override the already-known failure.
+  });
+}
+
+async function downloadRestrictedAttachment(attachment: ResolvedAttachment, maxBytes: number) {
+  const url = attachmentDestination(attachment.url);
+  if (!url) return { failure: { error: 'unsupported_attachment_destination' } } as const;
+
+  const { filename } = attachment;
+  const downloadFailed = { error: 'download_failed', filename } as const;
+  let httpStatus: number | undefined;
+  try {
+    // The URL signature is the auth. Do not send Aula cookies or follow redirects.
+    const res = await fetch(url, { redirect: 'manual' });
+    httpStatus = res.status;
+    if (!res.ok) {
+      await cancelAttachmentBody(res.body);
+      return { failure: { ...downloadFailed, httpStatus } };
+    }
+
+    const tooLarge = (bytes: number) =>
+      ({ failure: { error: 'attachment_too_large', filename, bytes, maxBytes } }) as const;
+    const declared = Number(res.headers.get('content-length') ?? '0');
+    if (declared > maxBytes) {
+      await cancelAttachmentBody(res.body);
+      return tooLarge(declared);
+    }
+    if (!res.body) return { data: Buffer.alloc(0) };
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) {
+          await cancelAttachmentBody(reader);
+          return tooLarge(bytes);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return { data: Buffer.concat(chunks, bytes) };
+  } catch {
+    return { failure: { ...downloadFailed, ...(httpStatus !== undefined ? { httpStatus } : {}) } };
+  }
+}
+
+// Preserve the standalone message downloader's behavior; text extraction uses the
+// restricted transport for both post and message attachments.
+async function downloadMessageAttachmentToDisk(attachment: ResolvedAttachment, prefix: string) {
+  const { url, filename } = attachment;
+  const res = await fetch(url);
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
-    return { error: 'download_failed', httpStatus: res.status, filename: args.filename, body };
+    return { error: 'download_failed', filename, httpStatus: res.status, body };
   }
 
   const declared = Number(res.headers.get('content-length') ?? '0');
   if (declared > ATTACHMENT_MAX_BYTES) {
     return {
       error: 'attachment_too_large',
-      filename: args.filename,
+      filename,
       bytes: declared,
       maxBytes: ATTACHMENT_MAX_BYTES,
     };
@@ -63,12 +151,16 @@ async function downloadAttachmentToDisk(args: {
   if (buf.byteLength > ATTACHMENT_MAX_BYTES) {
     return {
       error: 'attachment_too_large',
-      filename: args.filename,
+      filename,
       bytes: buf.byteLength,
       maxBytes: ATTACHMENT_MAX_BYTES,
     };
   }
 
+  return writeAttachmentToDisk(attachment, prefix, buf);
+}
+
+async function writeAttachmentToDisk(attachment: ResolvedAttachment, prefix: string, buf: Buffer) {
   const baseDir = process.env.AULA_MCP_ATTACHMENTS_DIR ?? join(tmpdir(), 'aula-attachments');
   await mkdir(baseDir, { recursive: true });
   // `\w` is ASCII-only, so it mangled every Danish attachment it touched —
@@ -76,16 +168,16 @@ async function downloadAttachmentToDisk(args: {
   // and digits instead. Path separators, `..` traversal and control
   // characters are still replaced, so this is no less strict: it stops
   // punishing æ, ø and å for not being ASCII.
-  const safeName = args.filename.replace(/[^\p{L}\p{N}.\-_ ]+/gu, '_');
-  const path = join(baseDir, `${args.prefix}-${safeName}`);
+  const safeName = attachment.filename.replace(/[^\p{L}\p{N}.\-_ ]+/gu, '_');
+  const path = join(baseDir, `${prefix}-${safeName}`);
   await writeFile(path, buf, { mode: 0o600 });
 
   return {
     ok: true,
     path,
-    filename: args.filename,
+    filename: attachment.filename,
     bytes: buf.length,
-    ...(args.mediaType ? { mediaType: args.mediaType } : {}),
+    ...(attachment.mediaType ? { mediaType: attachment.mediaType } : {}),
   };
 }
 
@@ -248,21 +340,124 @@ async function mapLimit<T, R>(
   return out;
 }
 
-interface PdfTextResult {
-  text: string;
-  total: number;
-  info: unknown;
+function postAttachments(post: AulaPost) {
+  return (post.attachments ?? []).flatMap((a) => {
+    const url = a.file?.url ?? a.url;
+    if (!url) return [];
+    return [
+      {
+        name: a.file?.name ?? a.name,
+        url,
+        ...(a.file?.mediaType ? { mediaType: a.file.mediaType } : {}),
+      },
+    ];
+  });
+}
+
+async function resolvePostAttachment(
+  context: AulaContext,
+  args: z.infer<z.ZodObject<typeof postAttachmentShape>>,
+) {
+  const selector = { postId: args.postId, attachmentIndex: args.attachmentIndex };
+  let post: AulaPost | undefined;
+  try {
+    const client = await context.getClient();
+    await context.getGuardianUserId();
+    const institutionProfileIds = await client.getFamilyInstitutionProfileIds();
+    const page = await client.getPosts({
+      institutionProfileIds,
+      index: args.index ?? 0,
+      ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    });
+    post = page?.posts?.find((item) => item.id === args.postId);
+  } catch (e) {
+    const failure = describeReadFailure(e);
+    return {
+      error: 'post_lookup_failed',
+      reason: failure.error,
+      retryable: failure.retryable,
+      ...selector,
+    };
+  }
+  if (!post) return { error: 'post_not_found', ...selector };
+
+  const file = postAttachments(post)[args.attachmentIndex];
+  if (!file) return { error: 'attachment_not_found', ...selector };
+
+  return {
+    attachment: {
+      url: file.url,
+      filename: file.name ?? `attachment-${args.attachmentIndex}.bin`,
+      ...(file.mediaType ? { mediaType: file.mediaType } : {}),
+    },
+  };
+}
+
+async function resolveMessageAttachment(
+  context: AulaContext,
+  args: z.infer<z.ZodObject<typeof messageAttachmentShape>> & { page?: number | undefined },
+) {
+  const client = await context.getClient();
+  await context.getGuardianUserId();
+  const { messages } = await client.getMessagesForThread(
+    args.threadId,
+    args.page === undefined ? undefined : { page: args.page },
+  );
+  const flat = messages.flatMap((m) => m.attachments ?? []);
+  const att = flat[args.attachmentIndex];
+  // Media attachments may put the file envelope under media.file instead.
+  const file = att?.file ?? att?.media?.file;
+  if (!file?.url) {
+    return {
+      error: 'attachment_not_found',
+      threadId: args.threadId,
+      attachmentIndex: args.attachmentIndex,
+      totalAttachments: flat.length,
+    };
+  }
+  return {
+    attachment: {
+      url: file.url,
+      filename: file.name ?? `attachment-${args.attachmentIndex}.bin`,
+      ...(file.mediaType ? { mediaType: file.mediaType } : {}),
+    },
+  };
+}
+
+async function downloadVerifiedAttachment(
+  context: AulaContext,
+  source: z.infer<typeof verifiedAttachmentInput>['source'],
+  maxBytes: number,
+) {
+  let result: Awaited<
+    ReturnType<typeof resolvePostAttachment> | ReturnType<typeof resolveMessageAttachment>
+  >;
+  try {
+    result =
+      source.type === 'post'
+        ? await resolvePostAttachment(context, source)
+        : await resolveMessageAttachment(context, source);
+  } catch (e) {
+    const failure = describeReadFailure(e);
+    return {
+      failure: {
+        error: 'attachment_lookup_failed',
+        reason: failure.error,
+        retryable: failure.retryable,
+      },
+    };
+  }
+  if (!result.attachment) return { failure: result };
+  return downloadRestrictedAttachment(result.attachment, maxBytes);
 }
 
 /** Keep only what a reader (and the attachment-download tool) needs. Exported for tests. */
 export function slimPost(post: AulaPost) {
-  const attachments = (post.attachments ?? [])
-    .map((a) => ({
-      name: a.file?.name ?? a.name,
-      url: a.file?.url ?? a.url, // get_attachment needs the exact URL
-      ...(a.file?.mediaType ? { mediaType: a.file.mediaType } : {}),
-    }))
-    .filter((a) => a.url);
+  const attachments = postAttachments(post).map(({ name, mediaType }, attachmentIndex) => ({
+    name,
+    attachmentIndex,
+    ...(mediaType ? { mediaType } : {}),
+  }));
 
   return {
     id: post.id, // needed for aula.posts.get_attachment's postId
@@ -1313,120 +1508,106 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         '`attachmentIndex` is zero-based across all attachments in the ' +
         'thread, flattened message-by-message in the order returned by ' +
         '`aula.messages.get_thread`.',
-      inputSchema: {
-        threadId: z.number().int().positive(),
-        attachmentIndex: z.number().int().min(0),
-      },
+      inputSchema: messageAttachmentShape,
     },
     async (args) => {
-      const client = await context.getClient();
-      await context.getGuardianUserId();
-      // Re-fetch the thread to get a fresh URL; presigned URLs age out
-      // within ~1h and we never want to download against a cached one.
-      const { messages } = await client.getMessagesForThread(args.threadId);
-      const flat = messages.flatMap((m) => m.attachments ?? []);
-      const att = flat[args.attachmentIndex];
-      // Images (and other media) arrive with `file: null` and the real envelope
-      // under `media.file`.
-      const file = att?.file ?? att?.media?.file;
-      if (!file?.url) {
-        return jsonContent({
-          error: 'attachment_not_found',
-          threadId: args.threadId,
-          attachmentIndex: args.attachmentIndex,
-          totalAttachments: flat.length,
-        });
-      }
-      const result = await downloadAttachmentToDisk({
-        url: file.url,
-        filename: file.name ?? `attachment-${args.attachmentIndex}.bin`,
-        prefix: `${args.threadId}-${args.attachmentIndex}`,
-        ...(file.mediaType ? { mediaType: file.mediaType } : {}),
-      });
-      return jsonContent(result);
+      const result = await resolveMessageAttachment(context, args);
+      if (!result.attachment) return jsonContent(result);
+      return jsonContent(
+        await downloadMessageAttachmentToDisk(
+          result.attachment,
+          `${args.threadId}-${args.attachmentIndex}`,
+        ),
+      );
     },
   );
 
   // --- aula.posts.get_attachment -------------------------------------------
   //
-  // Same rationale as aula.messages.get_attachment above: keep the presigned
-  // URL out of the model's emit path. Posts differ only in that the caller
-  // already holds the URL, from the attachments array in aula.posts.list.
-
   server.registerTool(
     'aula.posts.get_attachment',
     {
       title: 'Download a post attachment to local disk',
       description:
         'Download an attachment from a news feed post and write it to a local ' +
-        'temporary file, returning the path. Pass `url` and `name` exactly as ' +
-        'they appear in the attachments array from `aula.posts.list` — the ' +
-        'CloudFront signature is part of the URL, so altering a single ' +
-        'character produces a MalformedSignature 403.',
-      inputSchema: {
-        postId: z.number().int().describe('The post the attachment belongs to (names the file).'),
-        url: z.string().url().describe('The exact presigned URL from the posts feed.'),
-        filename: z.string().describe("e.g. 'Kostplan_juni_2026.pdf'"),
-      },
+        'temporary file, returning the path. Use `postId` and `attachmentIndex` from ' +
+        '`aula.posts.list` with the default family scope and no unread filter. ' +
+        'Repeat any `index` and `limit` used to list that page. The server re-fetches ' +
+        'the page and only downloads direct HTTPS CloudFront attachments.',
+      inputSchema: postAttachmentShape,
     },
     async (args) => {
+      const result = await resolvePostAttachment(context, args);
+      if (!result.attachment) return jsonContent(result);
+      const download = await downloadRestrictedAttachment(result.attachment, ATTACHMENT_MAX_BYTES);
+      if (download.failure) {
+        return jsonContent(
+          download.failure.error === 'unsupported_attachment_destination'
+            ? { ...download.failure, postId: args.postId, attachmentIndex: args.attachmentIndex }
+            : download.failure,
+        );
+      }
       return jsonContent(
-        await downloadAttachmentToDisk({
-          url: args.url,
-          filename: args.filename,
-          prefix: `post-${args.postId}`,
-        }),
+        await writeAttachmentToDisk(
+          result.attachment,
+          `post-${args.postId}-${args.attachmentIndex}`,
+          download.data,
+        ),
       );
     },
   );
 
   // --- aula.utils.extract_pdf_text ------------------------------------------
   //
-  // Aula sends a lot of what parents actually need as PDF attachments —
-  // menus, packing lists, trip letters — so downloading one is only half the
-  // job. pdf-parse is imported lazily: it pulls in pdf.js, and a server whose
-  // user never opens a PDF should not pay for that at boot.
-
   server.registerTool(
     'aula.utils.extract_pdf_text',
     {
-      title: 'Extract text from a local PDF file',
+      title: 'Extract text from an Aula PDF attachment',
       description:
-        'Read a PDF from a local absolute path — typically one returned by ' +
-        'aula.posts.get_attachment or aula.messages.get_attachment — and ' +
-        'return its text so it can be read or summarised.',
-      inputSchema: {
-        path: z.string().describe('Absolute local path to the PDF.'),
-      },
+        'Extract text in memory from a verified Aula post or thread attachment. ' +
+        'For a post, use the unfiltered family feed and repeat its index and limit. ' +
+        'For a message, flatten attachments in the order returned by aula.messages.get_thread ' +
+        'and repeat its page if used. Only direct HTTPS CloudFront links are supported. ' +
+        'Paths and URLs are not accepted.',
+      inputSchema: verifiedAttachmentInput,
     },
-    async (args) => {
-      let parser: { getText(): Promise<PdfTextResult>; destroy?(): Promise<void> } | undefined;
+    async ({ source }) => {
+      const download = await downloadVerifiedAttachment(context, source, PDF_MAX_BYTES);
+      if (download.failure) return jsonContent({ ok: false, ...download.failure });
+
+      if (!/^%PDF-(?:1\.[0-7]|2\.0)[\r\n]/.test(download.data.toString('latin1', 0, 9))) {
+        return jsonContent({ ok: false, error: 'not_a_pdf' });
+      }
       try {
-        const { PDFParse } = (await import('pdf-parse')) as unknown as {
-          PDFParse: new (opts: {
-            data: Buffer;
-          }) => {
-            getText(): Promise<PdfTextResult>;
-            destroy?(): Promise<void>;
-          };
-        };
-        parser = new PDFParse({ data: await readFile(args.path) });
-        const result = await parser.getText();
-        return jsonContent({
-          ok: true,
-          text: result.text,
-          pages: result.total,
-          info: result.info,
+        const { PDFParse } = await import('pdf-parse');
+        const parser = new PDFParse({
+          data: download.data,
+          stopAtErrors: true,
+          isEvalSupported: false,
+          useSystemFonts: false,
+          useWorkerFetch: false,
         });
-      } catch (error) {
-        return jsonContent({
-          ok: false,
-          error: 'failed_to_read_pdf',
-          message: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        // v2 holds pdf.js resources open; release them even on the error path.
-        if (parser?.destroy) await parser.destroy();
+        try {
+          let text = '';
+          for (let page = 1; ; page++) {
+            const { total, text: pageText } = await parser.getText({ partial: [page] });
+            const remaining = PDF_MAX_TEXT - text.length;
+            text += pageText.slice(0, remaining);
+            const hasMorePages = page < total;
+            if (!hasMorePages || page === PDF_MAX_PAGES || text.length === PDF_MAX_TEXT) {
+              return jsonContent({
+                ok: true,
+                text,
+                pages: total,
+                truncated: hasMorePages || pageText.length > remaining,
+              });
+            }
+          }
+        } finally {
+          await parser.destroy();
+        }
+      } catch {
+        return jsonContent({ ok: false, error: 'failed_to_read_pdf' });
       }
     },
   );

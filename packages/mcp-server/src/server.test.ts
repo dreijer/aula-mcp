@@ -13,11 +13,11 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { AulaTokens } from '@aula-mcp/aula-auth';
-import type { AulaClient } from '@aula-mcp/aula-client';
+import type { AulaClient, AulaPost, GetPostsArgs } from '@aula-mcp/aula-client';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { Hono } from 'hono';
@@ -35,6 +35,37 @@ const TOKENS: AulaTokens = {
 
 /** Mirrors ATTACHMENT_MAX_BYTES in tools.ts (module-private there). */
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+const PDF_MAX_BYTES = 10 * 1024 * 1024;
+const PDF_MAX_TEXT = 100_000;
+const PDF_TOOL = 'aula.utils.extract_pdf_text';
+const MESSAGE_PDF_URL = 'https://dexample.cloudfront.net/thread-letter.pdf';
+
+/** Generate a tiny, valid PDF without a file fixture or a PDF writer dependency. */
+function pdfFixture(pages: string[][]): Buffer {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  for (const lines of pages) {
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`,
+    );
+    const stream = `BT /F1 10 Tf 12 TL 40 750 Td ${lines.map((line) => `(${line}) Tj T*`).join('\n')} ET\n`;
+    objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`);
+  }
+  let pdf = '%PDF-1.7\n';
+  const offsets = objects.map((object, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`;
+  pdf += offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+  pdf += `trailer\n<< /Size ${offsets.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf);
+}
 
 interface FakeAttachmentFile {
   name?: string;
@@ -77,7 +108,35 @@ const THREADS: Record<number, Array<{ attachments?: FakeAttachment[] }>> = {
       ],
     },
   ],
+  80: [{ attachments: [{ file: { url: MESSAGE_PDF_URL } }] }],
 };
+
+const POST_ATTACHMENT_URL =
+  'https://dexample.cloudfront.net/program.pdf?Signature=demo%2Bsignature&Key-Pair-Id=fixture';
+const POSTS: AulaPost[] = [
+  {
+    id: 314,
+    attachments: [
+      { name: 'Not a downloadable file' },
+      {
+        file: {
+          name: 'Sommerfest program.pdf',
+          url: POST_ATTACHMENT_URL,
+          mediaType: 'application/pdf',
+        },
+      },
+    ],
+  },
+  {
+    id: 42,
+    attachments: [
+      { name: 'Bålhytten på Ærø - lørdag.pdf', url: 'https://dexample.cloudfront.net/dansk' },
+      { name: '../Bålhytten/ø\u0000.pdf', url: 'https://dexample.cloudfront.net/dansk-2' },
+      { name: 'unsupported.txt', url: 'https://cdn.test/unsupported' },
+      { name: 'non-https.txt', url: 'http://dexample.cloudfront.net/unsupported' },
+    ],
+  },
+];
 
 interface FakeOptions {
   /** Thread id to its messages, for aula.messages.get_attachment. */
@@ -133,6 +192,15 @@ function fakeContext(opts: FakeOptions = {}): AulaContext {
     },
     async getMessagesForThread(threadId: number) {
       return { subject: 'Sommerfest', messages: opts.threads?.[threadId] ?? [] };
+    },
+    async getFamilyInstitutionProfileIds() {
+      return [5000, 9001];
+    },
+    async getPosts(args: GetPostsArgs) {
+      if (args.institutionProfileIds?.join(',') !== '5000,9001' || (args.onlyUnread ?? false)) {
+        throw new Error('Expected the full family feed');
+      }
+      return { posts: args.index === 20 && args.limit === 10 ? POSTS : POSTS.slice(1) };
     },
   };
   return {
@@ -523,8 +591,7 @@ describe('MCP server: tools/call(aula.presence.set_template)', () => {
 // ---------------------------------------------------------------------------
 // aula.messages.get_attachment / aula.posts.get_attachment
 //
-// Both call the same downloadAttachmentToDisk helper, so each branch is
-// covered once through the messages tool and spot-checked from the posts one.
+// Covers the standalone downloads and the in-memory PDF tool.
 //
 // `fetch` is stubbed for the whole block: the tool deliberately uses plain
 // global fetch (the CloudFront signature in the URL is the auth), and the
@@ -533,7 +600,7 @@ describe('MCP server: tools/call(aula.presence.set_template)', () => {
 // AULA_MCP_ATTACHMENTS_DIR, removed in afterAll.
 // ---------------------------------------------------------------------------
 
-describe('MCP server: tools/call(aula.messages.get_attachment)', () => {
+describe('MCP server: attachment downloads and PDF extraction', () => {
   let dir: string;
   let previousDir: string | undefined;
   let realFetch: typeof globalThis.fetch;
@@ -556,12 +623,12 @@ describe('MCP server: tools/call(aula.messages.get_attachment)', () => {
   });
 
   /** Replace global fetch with one that records URLs and replays `respond`. */
-  function stubFetch(respond: (url: string) => Response): void {
+  function stubFetch(respond: (url: string, init?: RequestInit) => Response): void {
     requested = [];
-    globalThis.fetch = ((input: string | URL | Request) => {
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       requested.push(url);
-      return Promise.resolve(respond(url));
+      return Promise.resolve(respond(url, init));
     }) as unknown as typeof globalThis.fetch;
   }
 
@@ -731,21 +798,75 @@ describe('MCP server: tools/call(aula.messages.get_attachment)', () => {
     expect(out.bytes).toBe(ATTACHMENT_MAX_BYTES);
   });
 
-  // The posts tool differs only in how it arrives at a URL, so these two
-  // assert the shared helper behaves identically from the other call site.
-  test('aula.posts.get_attachment writes with its own post- prefix', async () => {
+  test('downloads the listed post attachment using the scoped feed page and Aula metadata', async () => {
     stubFetch(() => new Response('%PDF-1.7 nyhed'));
+    const page = await harness.call(28, 'aula.posts.list', { index: 20, limit: 10 });
+    expect(page.posts).toMatchObject([
+      { id: 314, attachments: [{ attachmentIndex: 0, name: 'Sommerfest program.pdf' }] },
+      { id: 42 },
+    ]);
+    expect(JSON.stringify(page)).not.toContain(POST_ATTACHMENT_URL);
     const out = await harness.call(29, 'aula.posts.get_attachment', {
       postId: 314,
-      url: 'https://cdn.test/post-attachment',
-      filename: 'Sommerfest program.pdf',
+      attachmentIndex: 0,
+      index: 20,
+      limit: 10,
+      url: 'https://cdn.test/ignored',
+      filename: 'ignored.pdf',
     });
     expect(out.ok).toBe(true);
-    expect(out.path).toBe(join(dir, 'post-314-Sommerfest program.pdf'));
+    expect(out.path).toBe(join(dir, 'post-314-0-Sommerfest program.pdf'));
     expect(out.bytes).toBe(14);
-    // The posts tool has no mediaType to pass, so the key stays off.
-    expect('mediaType' in out).toBe(false);
-    expect(requested).toEqual(['https://cdn.test/post-attachment']);
+    expect(out.mediaType).toBe('application/pdf');
+    expect(requested).toEqual([POST_ATTACHMENT_URL]);
+  });
+
+  test('does not download when the post or its attachment is missing from the selected page', async () => {
+    stubFetch(() => new Response('unexpected'));
+    const missingPost = await harness.call(33, 'aula.posts.get_attachment', {
+      postId: 314,
+      attachmentIndex: 0,
+    });
+    const missingAttachment = await harness.call(34, 'aula.posts.get_attachment', {
+      postId: 314,
+      attachmentIndex: 1,
+      index: 20,
+      limit: 10,
+    });
+    expect(missingPost.error).toBe('post_not_found');
+    expect(missingAttachment.error).toBe('attachment_not_found');
+    expect(requested).toEqual([]);
+  });
+
+  test.each([2, 3])(
+    'rejects unsupported post destination at index %i before fetch',
+    async (attachmentIndex) => {
+      stubFetch(() => new Response('unexpected'));
+      const out = await harness.call(35, 'aula.posts.get_attachment', {
+        postId: 42,
+        attachmentIndex,
+      });
+      expect(out.error).toBe('unsupported_attachment_destination');
+      expect(requested).toEqual([]);
+    },
+  );
+
+  test('does not follow post attachment redirects or expose their contents', async () => {
+    const target = 'https://cdn.test/redirected';
+    stubFetch((_url, init) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response('redirect details', { status: 302, headers: { location: target } });
+    });
+    const out = await harness.call(36, 'aula.posts.get_attachment', {
+      postId: 42,
+      attachmentIndex: 0,
+    });
+    expect(out).toEqual({
+      error: 'download_failed',
+      httpStatus: 302,
+      filename: 'Bålhytten på Ærø - lørdag.pdf',
+    });
+    expect(requested).toEqual(['https://dexample.cloudfront.net/dansk']);
   });
 
   test('keeps Danish letters in the on-disk filename', async () => {
@@ -755,11 +876,10 @@ describe('MCP server: tools/call(aula.messages.get_attachment)', () => {
     stubFetch(() => new Response('%PDF-1.7'));
     const out = await harness.call(31, 'aula.posts.get_attachment', {
       postId: 42,
-      url: 'https://cdn.test/dansk',
-      filename: 'Bålhytten på Ærø - lørdag.pdf',
+      attachmentIndex: 0,
     });
     expect(out.ok).toBe(true);
-    expect(out.path).toBe(join(dir, 'post-42-Bålhytten på Ærø - lørdag.pdf'));
+    expect(out.path).toBe(join(dir, 'post-42-0-Bålhytten på Ærø - lørdag.pdf'));
     expect(dirname(out.path as string)).toBe(dir);
   });
 
@@ -768,21 +888,151 @@ describe('MCP server: tools/call(aula.messages.get_attachment)', () => {
     stubFetch(() => new Response('x'));
     const out = await harness.call(32, 'aula.posts.get_attachment', {
       postId: 42,
-      url: 'https://cdn.test/dansk',
-      filename: '../Bålhytten/ø\u0000.pdf',
+      attachmentIndex: 1,
     });
-    expect(out.path).toBe(join(dir, 'post-42-.._Bålhytten_ø_.pdf'));
+    expect(out.path).toBe(join(dir, 'post-42-1-.._Bålhytten_ø_.pdf'));
     expect(dirname(out.path as string)).toBe(dir);
   });
 
-  test('aula.posts.get_attachment surfaces download_failed the same way', async () => {
-    stubFetch(() => new Response('gone', { status: 404 }));
+  test('returns only the HTTP status on an upstream post download failure', async () => {
+    const response = new Response('private upstream details', { status: 404 });
+    Object.defineProperty(response, 'text', {
+      value: () => {
+        throw new Error('upstream error body must not be read');
+      },
+    });
+    stubFetch(() => response);
     const out = await harness.call(30, 'aula.posts.get_attachment', {
       postId: 314,
-      url: 'https://cdn.test/post-attachment',
+      attachmentIndex: 0,
+      index: 20,
+      limit: 10,
+    });
+    expect(out).toEqual({
+      error: 'download_failed',
+      httpStatus: 404,
       filename: 'Sommerfest program.pdf',
     });
-    expect(out.error).toBe('download_failed');
-    expect(out.httpStatus).toBe(404);
+  });
+
+  test.each([
+    {
+      source: { type: 'post', postId: 314, attachmentIndex: 0, index: 20, limit: 10 },
+      url: POST_ATTACHMENT_URL,
+    },
+    { source: { type: 'message', threadId: 80, attachmentIndex: 0 }, url: MESSAGE_PDF_URL },
+  ])(
+    'extracts text in memory from the verified $source.type attachment',
+    async ({ source, url }) => {
+      const before = await readdir(dir);
+      stubFetch((_url, init) => {
+        expect(init?.redirect).toBe('manual');
+        return new Response(pdfFixture([['Offline fixture text']]));
+      });
+      const out = await harness.call(37, PDF_TOOL, { source });
+      expect(out).toMatchObject({ ok: true, pages: 1, truncated: false });
+      expect(out.text).toContain('Offline fixture text');
+      expect(requested).toEqual([url]);
+      expect(await readdir(dir)).toEqual(before);
+    },
+  );
+
+  test('PDF references must resolve to an attachment of the selected parent', async () => {
+    stubFetch(() => new Response('unexpected'));
+    for (const [source, error] of [
+      [{ type: 'post', postId: 314, attachmentIndex: 0 }, 'post_not_found'],
+      [{ type: 'message', threadId: 78, attachmentIndex: 0 }, 'attachment_not_found'],
+      [{ type: 'message', threadId: 77, attachmentIndex: 0 }, 'unsupported_attachment_destination'],
+    ] as const) {
+      const out = await harness.call(38, PDF_TOOL, { source });
+      expect(out).toMatchObject({ ok: false, error });
+    }
+    expect(requested).toEqual([]);
+  });
+
+  test('PDF arguments reject local paths and URLs even alongside a verified reference', async () => {
+    stubFetch(() => new Response('unexpected'));
+    const source = { type: 'message', threadId: 80, attachmentIndex: 0 };
+    for (const args of [
+      { path: '/documents/test.pdf' },
+      { source, path: '/documents/test.pdf' },
+      { source: { ...source, url: 'https://cdn.test/test.pdf' } },
+    ]) {
+      const r = await harness.rpc({
+        jsonrpc: '2.0',
+        id: 39,
+        method: 'tools/call',
+        params: { name: PDF_TOOL, arguments: args },
+      });
+      expect(r.result).toMatchObject({ isError: true });
+    }
+    expect(requested).toEqual([]);
+  });
+
+  test.each([
+    ['not a PDF', 'not_a_pdf'],
+    ['%PDF-1.7\n', 'failed_to_read_pdf'],
+  ])('rejects invalid PDF bytes even when served as application/pdf (%s)', async (body, error) => {
+    stubFetch(() => new Response(body, { headers: { 'content-type': 'application/pdf' } }));
+    const out = await harness.call(40, PDF_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toEqual({ ok: false, error });
+  });
+
+  test.each([true, false])(
+    'cancels an oversized PDF stream (declared length: %s)',
+    async (declared) => {
+      let pulls = 0;
+      let cancelled = false;
+      const chunk = new Uint8Array(PDF_MAX_BYTES / 2);
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls++;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      stubFetch(
+        () =>
+          new Response(body, {
+            headers: declared ? { 'content-length': String(PDF_MAX_BYTES + 1) } : {},
+          }),
+      );
+      const out = await harness.call(41, PDF_TOOL, {
+        source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+      });
+      expect(out).toMatchObject({
+        ok: false,
+        error: 'attachment_too_large',
+        maxBytes: PDF_MAX_BYTES,
+        bytes: declared ? PDF_MAX_BYTES + 1 : PDF_MAX_BYTES * 1.5,
+      });
+      expect(cancelled).toBe(true);
+      expect(pulls).toBeLessThanOrEqual(declared ? 1 : 4);
+    },
+  );
+
+  test('caps extracted PDF text and reports truncation', async () => {
+    const lines = Array.from({ length: 60 }, () => 'abcdef '.repeat(12));
+    stubFetch(() => new Response(pdfFixture(Array.from({ length: 24 }, () => lines))));
+    const out = await harness.call(42, PDF_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toMatchObject({ ok: true, pages: 24, truncated: true });
+    expect(out.text).toHaveLength(PDF_MAX_TEXT);
+  });
+
+  test('does not extract text past the PDF page limit', async () => {
+    const pages = Array.from({ length: 50 }, () => ['Sample page']);
+    stubFetch(() => new Response(pdfFixture([...pages, ['Beyond the page limit']])));
+    const out = await harness.call(43, PDF_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toMatchObject({ ok: true, pages: 51, truncated: true });
+    expect(out.text).toContain('Sample page');
+    expect(out.text).not.toContain('Beyond the page limit');
   });
 });
