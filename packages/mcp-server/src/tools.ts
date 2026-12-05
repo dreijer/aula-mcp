@@ -23,6 +23,7 @@ import type { AulaContext } from './aula-context.ts';
 import { resolveCalendarRange, toCopenhagenIso } from './calendar-range.ts';
 import { GATED_CONTACT_FILTERS, gateContactList } from './contact-gate.ts';
 import { buildDiscoverManifest } from './discover.ts';
+import { DOCX_MAX_BYTES, extractDocxText } from './docx-text.ts';
 
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 const PDF_MAX_BYTES = 10 * 1024 * 1024;
@@ -1609,6 +1610,24 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       } catch {
         return jsonContent({ ok: false, error: 'failed_to_read_pdf' });
       }
+    },
+  );
+
+  server.registerTool(
+    'aula.utils.extract_docx_text',
+    {
+      title: 'Extract text from an Aula Word attachment',
+      description:
+        'Extract paragraphs and table text from a verified, macro-free Word (.docx) attachment. ' +
+        'Use the same post or message source reference as aula.utils.extract_pdf_text. ' +
+        'Only direct HTTPS CloudFront links are supported. Paths and URLs are not accepted. ' +
+        'Does not open embedded files or retrieve linked resources.',
+      inputSchema: verifiedAttachmentInput,
+    },
+    async ({ source }) => {
+      const download = await downloadVerifiedAttachment(context, source, DOCX_MAX_BYTES);
+      if (download.failure) return jsonContent({ ok: false, ...download.failure });
+      return jsonContent(await extractDocxText(download.data));
     },
   );
 }

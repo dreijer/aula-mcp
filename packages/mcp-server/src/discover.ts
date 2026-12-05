@@ -294,8 +294,13 @@ function buildCapabilities(
     posts: {
       summary:
         'Class-level news / posts feed (teacher updates), across school and club. ' +
-        'Attachments can be downloaded, and PDFs read as text.',
-      tools: ['aula.posts.list', 'aula.posts.get_attachment', 'aula.utils.extract_pdf_text'],
+        'Attachments can be downloaded, and PDFs and Word (.docx) documents read as text.',
+      tools: [
+        'aula.posts.list',
+        'aula.posts.get_attachment',
+        'aula.utils.extract_pdf_text',
+        'aula.utils.extract_docx_text',
+      ],
       notes:
         'Omit profileIds on aula.posts.list — the default covers every institution ' +
         'the family belongs to, and is the only way club posts appear.',

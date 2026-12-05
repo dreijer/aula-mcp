@@ -94,7 +94,7 @@ places only:
 | `aula.groups.list`, `aula.contacts.list` | Groups and contact lists (contacts respect Aula's consent settings) |
 | `aula.posts.list`, `aula.posts.get_attachment` | Posts and attachments; download by post ID and attachment index from the unfiltered family feed |
 | `aula.messages.list_threads`, `aula.messages.get_thread`, `aula.messages.get_attachment` | Messages (reading does not mark them read in Aula) |
-| `aula.utils.extract_pdf_text` | Text from verified PDF attachments on posts and messages |
+| `aula.utils.extract_pdf_text`, `aula.utils.extract_docx_text` | Text from verified PDF or Word attachments on posts and messages |
 | `aula.ugeplan.easyiq`, `aula.ugeplan.meebook`, `aula.ugeplan.easyiq_skoleportal` | Week plans from the school's widget provider |
 | `aula.lektier.easyiq`, `aula.opgaver.minuddannelse`, `aula.ugebrev.minuddannelse` | Homework, assignments, week letters |
 | `aula.huskelisten.systematic` | Homework reminders from Systematic |

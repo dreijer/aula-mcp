@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { crc32, deflateRawSync } from 'node:zlib';
 import type { AulaTokens } from '@aula-mcp/aula-auth';
 import type { AulaClient, AulaPost, GetPostsArgs } from '@aula-mcp/aula-client';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -38,7 +39,62 @@ const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 const PDF_MAX_BYTES = 10 * 1024 * 1024;
 const PDF_MAX_TEXT = 100_000;
 const PDF_TOOL = 'aula.utils.extract_pdf_text';
+const DOCX_TOOL = 'aula.utils.extract_docx_text';
 const MESSAGE_PDF_URL = 'https://dexample.cloudfront.net/thread-letter.pdf';
+const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+function docxFixture(
+  body: string,
+  {
+    macro = false,
+    extra = {},
+    documentPrefix = '',
+  }: { macro?: boolean; extra?: Record<string, string>; documentPrefix?: string } = {},
+): Buffer {
+  const parts = {
+    '[Content_Types].xml':
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      `<Override PartName="/word/document.xml" ContentType="${macro ? 'application/vnd.ms-word.document.macroEnabled.main+xml' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'}"/>` +
+      '</Types>',
+    '_rels/.rels':
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+      '</Relationships>',
+    'word/document.xml': `${documentPrefix}<w:document xmlns:w="${WORD_NS}"><w:body>${body}</w:body></w:document>`,
+    ...extra,
+  };
+  const files: Buffer[] = [];
+  const directory: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(parts)) {
+    const filename = Buffer.from(name);
+    const plain = Buffer.from(content);
+    const compressed = deflateRawSync(plain);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc32(plain), 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(plain.length, 22);
+    local.writeUInt16LE(filename.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50);
+    local.copy(central, 6, 4, 28);
+    central.writeUInt32LE(offset, 42);
+    files.push(local, filename, compressed);
+    directory.push(central, filename);
+    offset += local.length + filename.length + compressed.length;
+  }
+  const central = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(directory.length / 2, 8);
+  end.writeUInt16LE(directory.length / 2, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...files, central, end]);
+}
 
 /** Generate a tiny, valid PDF without a file fixture or a PDF writer dependency. */
 function pdfFixture(pages: string[][]): Buffer {
@@ -1034,5 +1090,127 @@ describe('MCP server: attachment downloads and PDF extraction', () => {
     expect(out).toMatchObject({ ok: true, pages: 51, truncated: true });
     expect(out.text).toContain('Sample page');
     expect(out.text).not.toContain('Beyond the page limit');
+  });
+
+  test.each([
+    {
+      source: { type: 'post', postId: 314, attachmentIndex: 0, index: 20, limit: 10 },
+      url: POST_ATTACHMENT_URL,
+    },
+    { source: { type: 'message', threadId: 80, attachmentIndex: 0 }, url: MESSAGE_PDF_URL },
+  ])('reads Word body text in memory from a verified $source.type', async ({ source, url }) => {
+    const before = await readdir(dir);
+    stubFetch((_url, init) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response(
+        docxFixture(
+          '<w:p><w:r><w:t>Newsletter &amp; dates</w:t></w:r></w:p>' +
+            '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Monday</w:t><w:tab/><w:t>Trip</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
+            '<w:p><w:r><w:instrText>FIELD</w:instrText><w:object><w:t>EMBEDDED</w:t></w:object></w:r></w:p>',
+          {
+            extra: {
+              'word/_rels/document.xml.rels':
+                '<Relationships><Relationship TargetMode="External" Target="https://cdn.test/resource"/></Relationships>',
+            },
+          },
+        ),
+      );
+    });
+    const out = await harness.call(44, DOCX_TOOL, { source });
+    expect(out).toEqual({ ok: true, text: 'Newsletter & dates\nMonday\tTrip', truncated: false });
+    expect(requested).toEqual([url]);
+    expect(await readdir(dir)).toEqual(before);
+  });
+
+  test('Word extraction rejects unverified references, URLs and paths without fetching', async () => {
+    stubFetch(() => new Response('unexpected'));
+    const post = { type: 'post', postId: 314, attachmentIndex: 0 };
+    expect(await harness.call(45, DOCX_TOOL, { source: post })).toMatchObject({
+      ok: false,
+      error: 'post_not_found',
+    });
+    for (const args of [
+      { path: '/documents/news.docx' },
+      { source: { ...post, index: 20, limit: 10, url: 'https://cdn.test/news.docx' } },
+    ]) {
+      const r = await harness.rpc({
+        jsonrpc: '2.0',
+        id: 46,
+        method: 'tools/call',
+        params: { name: DOCX_TOOL, arguments: args },
+      });
+      expect(r.result).toMatchObject({ isError: true });
+    }
+    expect(requested).toEqual([]);
+  });
+
+  test.each([
+    ['non-ZIP', () => Buffer.from('not a Word file')],
+    ['invalid Word XML', () => docxFixture('<w:p>')],
+    ['macro-enabled', () => docxFixture('', { macro: true })],
+    ['XML with DTD', () => docxFixture('', { documentPrefix: '<!DOCTYPE document>' })],
+  ] as const)('rejects an invalid .docx package (%s)', async (_kind, bytes) => {
+    stubFetch(() => new Response(bytes()));
+    const out = await harness.call(47, DOCX_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toEqual({ ok: false, error: 'invalid_docx' });
+  });
+
+  test('cancels a Word download with an oversized compressed stream', async () => {
+    let cancelled = false;
+    const chunk = new Uint8Array(5 * 1024 * 1024);
+    stubFetch(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+    );
+    const out = await harness.call(48, DOCX_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toMatchObject({
+      ok: false,
+      error: 'attachment_too_large',
+      maxBytes: 10 * 1024 * 1024,
+    });
+    expect(cancelled).toBe(true);
+  });
+
+  test('rejects an oversized expanded Word document', async () => {
+    stubFetch(() => new Response(docxFixture(`<!--${'x'.repeat(16 * 1024 * 1024)}-->`)));
+    const out = await harness.call(49, DOCX_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toEqual({ ok: false, error: 'docx_resource_limit' });
+  });
+
+  test('rejects a Word package with too many entries even if their contents are small', async () => {
+    const extra = Object.fromEntries(
+      Array.from({ length: 510 }, (_, index) => [`word/media/fixture-${index}.txt`, '']),
+    );
+    stubFetch(() => new Response(docxFixture('', { extra })));
+    const out = await harness.call(51, DOCX_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toEqual({ ok: false, error: 'docx_resource_limit' });
+  });
+
+  test('caps Word text separately from the expanded resource limit', async () => {
+    stubFetch(
+      () => new Response(docxFixture(`<w:p><w:r><w:t>${'x'.repeat(100_010)}</w:t></w:r></w:p>`)),
+    );
+    const out = await harness.call(50, DOCX_TOOL, {
+      source: { type: 'message', threadId: 80, attachmentIndex: 0 },
+    });
+    expect(out).toMatchObject({ ok: true, truncated: true });
+    expect(out.text).toHaveLength(100_000);
   });
 });
